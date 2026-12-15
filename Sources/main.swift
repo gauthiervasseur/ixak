@@ -3,6 +3,8 @@
 // Space starts/stops the automatic scrolling.
 
 import AppKit
+import AVFoundation
+import Carbon.HIToolbox
 import QuartzCore
 import UniformTypeIdentifiers
 
@@ -30,6 +32,22 @@ enum Prefs {
     static var opacity: Double {
         get { d.object(forKey: "opacity") as? Double ?? 0.92 }
         set { d.set(newValue, forKey: "opacity") }
+    }
+    static var cameraID: String? {
+        get { d.string(forKey: "cameraID") }
+        set { d.set(newValue, forKey: "cameraID") }
+    }
+    static var micID: String? {
+        get { d.string(forKey: "micID") }
+        set { d.set(newValue, forKey: "micID") }
+    }
+    static var countdown: Bool {
+        get { d.object(forKey: "countdown") as? Bool ?? true }
+        set { d.set(newValue, forKey: "countdown") }
+    }
+    static var scrollWithRecording: Bool {
+        get { d.object(forKey: "scrollWithRecording") as? Bool ?? true }
+        set { d.set(newValue, forKey: "scrollWithRecording") }
     }
     static var lastFile: String? {
         get { d.string(forKey: "lastFile") }
@@ -253,13 +271,20 @@ final class HUDView: NSView {
 
 // MARK: - Controller
 
-final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation {
+final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     let window: PrompterWindow
     let scrollView = NSScrollView()
     let textView = PromptTextView(usingTextLayoutManager: false)
     let topFade = FadeView(atTop: true)
     let bottomFade = FadeView(atTop: false)
     let hud = HUDView()
+    let recorder = Recorder()
+    private(set) lazy var recordBar = RecordBar(target: self, record: #selector(toggleRecording(_:)),
+                                                pause: #selector(togglePauseRecording(_:)))
+    let countdown = CountdownView()
+    private var previewPanel: PreviewPanel?
+    private var countdownTimer: Timer?
+    private var recordClock: Timer?
 
     private var timer: Timer?
     private var watchTimer: Timer?
@@ -282,6 +307,7 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
         configureWindow()
         configureViews()
         installKeyMonitor()
+        configureRecorder()
         watchTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.checkFileChanged() }
     }
 
@@ -342,6 +368,9 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
         content.addSubview(topFade)
         content.addSubview(bottomFade)
         content.addSubview(hud)
+        content.addSubview(recordBar)
+        content.addSubview(countdown)
+        updateRecordBar()
         updateInsets()
     }
 
@@ -357,6 +386,11 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
             case 115: self.backToTop(nil)                         // Home
             case 121, 124: self.nudge(pages: 0.6)                 // Page Down, → (presentation clickers)
             case 116, 123: self.nudge(pages: -0.6)                // Page Up, ←
+            case 15: self.toggleRecording(nil)                     // R (same key on any layout)
+            case 35: self.togglePauseRecording(nil)                // P
+            case 53:                                               // Esc cancels the countdown
+                guard self.recorder.state == .arming else { return e }
+                self.cancelCountdown()
             default:
                 switch e.charactersIgnoringModifiers {
                 case "=", "+": self.biggerText(nil)
@@ -403,6 +437,8 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
         - **Home** goes back to the top
         - **Page Down / Page Up** jump (works with presentation clickers)
         - **⌘0** puts the prompter back under the camera
+        - **R** records your camera in 1080p, **P** pauses, **R** again stops and saves
+        - From any app: **⌃⌥R** record / stop, **⌃⌥P** pause, **⌃⌥S** scroll
 
         > Drag the text to move the window, drag its edges to resize it.
 
@@ -509,7 +545,7 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
         "\(playing ? "▶︎" : "❚❚")  speed \(Int(Prefs.speed))"
     }
 
-    private func flashHUD(_ text: String) {
+    private func flashHUD(_ text: String, for seconds: Double = 1.6) {
         hud.setText(text)
         hudHide?.cancel()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.15; hud.animator().alphaValue = 1 }
@@ -518,7 +554,199 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
             NSAnimationContext.runAnimationGroup { $0.duration = 0.6; self.hud.animator().alphaValue = 0 }
         }
         hudHide = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    // MARK: Recording
+
+    private func configureRecorder() {
+        recorder.onStateChange = { [weak self] in self?.recordingStateChanged() }
+        recorder.onStarted = { [weak self] in
+            if Prefs.scrollWithRecording { self?.play() }
+        }
+        recorder.onSaved = { [weak self] url in self?.flashHUD("saved  \(url.lastPathComponent)", for: 4) }
+        recorder.onError = { [weak self] message in self?.showRecordingProblem(message) }
+    }
+
+    private func recordingStateChanged() {
+        updateRecordBar()
+        let live = recorder.state == .recording || recorder.state == .paused
+        if live, recordClock == nil {
+            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.updateRecordBar() }
+            RunLoop.main.add(t, forMode: .common)
+            recordClock = t
+        } else if !live {
+            recordClock?.invalidate()
+            recordClock = nil
+        }
+    }
+
+    private func updateRecordBar() {
+        recordBar.update(state: recorder.state, countingDown: countdownTimer != nil, seconds: recorder.seconds)
+    }
+
+    @objc func toggleRecording(_ sender: Any?) {
+        switch recorder.state {
+        case .idle: beginRecording()
+        case .arming: cancelCountdown()
+        case .recording, .paused:
+            recorder.stop()
+            pause()
+        case .saving: break
+        }
+    }
+
+    @objc func togglePauseRecording(_ sender: Any?) {
+        switch recorder.state {
+        case .recording:
+            recorder.pause()
+            pause()
+        case .paused:
+            recorder.resume()
+            if Prefs.scrollWithRecording { play() }
+        default: break
+        }
+    }
+
+    private func beginRecording() {
+        recorder.arm()
+        recorder.ensureSession { [weak self] ok, message in
+            guard let self, self.recorder.state == .arming else { return }
+            guard ok else {
+                self.recorder.cancelArm()
+                self.showRecordingProblem(message ?? "The camera could not start.")
+                return
+            }
+            if let message { self.flashHUD(message, for: 4) }
+            self.runCountdown(Prefs.countdown ? 3 : 0) { [weak self] in
+                guard let self, self.recorder.state == .arming else { return }
+                self.recorder.start(to: self.nextRecordingURL())
+            }
+        }
+    }
+
+    private func runCountdown(_ from: Int, then: @escaping () -> Void) {
+        guard from > 0 else { then(); return }
+        var n = from
+        countdown.show("\(n)")
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] t in
+            guard let self else { t.invalidate(); return }
+            n -= 1
+            if n > 0 { self.countdown.show("\(n)"); return }
+            t.invalidate()
+            self.countdownTimer = nil
+            self.countdown.hide()
+            then()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        countdownTimer = t
+        updateRecordBar()
+    }
+
+    private func cancelCountdown() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        countdown.hide()
+        recorder.cancelArm()
+        flashHUD("recording cancelled")
+    }
+
+    private func nextRecordingURL() -> URL {
+        let dir = recordingsFolder()
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let base = fileURL?.deletingPathExtension().lastPathComponent ?? "Їжак"
+        return dir.appendingPathComponent("\(base) \(f.string(from: Date())).mp4")
+    }
+
+    private func recordingsFolder() -> URL {
+        let dir = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Їжак", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func showRecordingProblem(_ message: String) {
+        let a = NSAlert()
+        a.messageText = "Recording"
+        a.informativeText = message
+        a.addButton(withTitle: "OK")
+        let privacy = message.contains("Privacy")
+        if privacy { a.addButton(withTitle: "Open Privacy Settings") }
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertSecondButtonReturn, privacy,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func toggleCameraPreview(_ sender: Any?) {
+        if let p = previewPanel, p.isVisible { p.close(); return }
+        recorder.ensureSession { [weak self] ok, message in
+            guard let self else { return }
+            guard ok else { self.showRecordingProblem(message ?? "The camera could not start."); return }
+            self.recorder.previewOpen = true
+            let p = self.previewPanel ?? PreviewPanel(session: self.recorder.session)
+            p.onClose = { [weak self] in
+                self?.recorder.previewOpen = false
+                self?.recorder.stopSessionIfIdle()
+            }
+            if self.previewPanel == nil {
+                self.previewPanel = p
+                if !p.setFrameUsingName("IxakPreview") {
+                    let f = self.window.frame
+                    p.setFrameTopLeftPoint(NSPoint(x: f.midX - p.frame.width / 2, y: f.minY - 12))
+                }
+                p.setFrameAutosaveName("IxakPreview")
+            }
+            p.mirror()
+            p.orderFront(nil)
+        }
+    }
+
+    @objc func toggleCountdown(_ sender: Any?) { Prefs.countdown.toggle() }
+    @objc func toggleScrollWithRecording(_ sender: Any?) { Prefs.scrollWithRecording.toggle() }
+
+    @objc func showLastRecording(_ sender: Any?) {
+        if let url = recorder.lastSaved { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    @objc func openRecordingsFolder(_ sender: Any?) { NSWorkspace.shared.open(recordingsFolder()) }
+
+    /// A submenu listing cameras or microphones, refreshed each time it opens.
+    func deviceMenu(audio: Bool) -> NSMenu {
+        let m = NSMenu(title: audio ? "Microphone" : "Camera")
+        m.identifier = NSUserInterfaceItemIdentifier(audio ? "mics" : "cameras")
+        m.delegate = self
+        return m
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let kind = menu.identifier?.rawValue, kind == "mics" || kind == "cameras" else { return }
+        let audio = kind == "mics"
+        menu.removeAllItems()
+        let devices = audio ? Recorder.microphones() : Recorder.cameras()
+        let current = (audio ? Recorder.microphone() : Recorder.camera())?.uniqueID
+        for d in devices {
+            let i = NSMenuItem(title: d.localizedName, action: #selector(selectDevice(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = (audio ? "a:" : "v:") + d.uniqueID
+            i.state = d.uniqueID == current ? .on : .off
+            menu.addItem(i)
+        }
+        if devices.isEmpty {
+            let i = NSMenuItem(title: audio ? "No microphone found" : "No camera found", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+    }
+
+    @objc func selectDevice(_ sender: NSMenuItem) {
+        guard let tag = sender.representedObject as? String else { return }
+        let id = String(tag.dropFirst(2))
+        if tag.hasPrefix("a:") { Prefs.micID = id } else { Prefs.cameraID = id }
+        recorder.reconfigure()
+        flashHUD(sender.title)
     }
 
     // MARK: Menu actions
@@ -603,6 +831,21 @@ final class PrompterController: NSObject, NSWindowDelegate, NSMenuItemValidation
         case #selector(toggleCentered(_:)): item.state = Prefs.centered ? .on : .off
         case #selector(toggleCaptureHiding(_:)): item.state = Prefs.hiddenFromCapture ? .on : .off
         case #selector(reload(_:)): return fileURL != nil
+        case #selector(toggleRecording(_:)):
+            switch recorder.state {
+            case .idle: item.title = "Start Recording"
+            case .arming: item.title = "Cancel Recording"
+            case .recording, .paused: item.title = "Stop and Save Recording"
+            case .saving: item.title = "Saving…"; return false
+            }
+        case #selector(togglePauseRecording(_:)):
+            item.title = recorder.state == .paused ? "Resume Recording" : "Pause Recording"
+            return recorder.state == .recording || recorder.state == .paused
+        case #selector(toggleCameraPreview(_:)): item.state = previewPanel?.isVisible == true ? .on : .off
+        case #selector(toggleCountdown(_:)): item.state = Prefs.countdown ? .on : .off
+        case #selector(toggleScrollWithRecording(_:)): item.state = Prefs.scrollWithRecording ? .on : .off
+        case #selector(showLastRecording(_:)): return recorder.lastSaved != nil
+        case #selector(selectDevice(_:)): return recorder.state == .idle
         default: break
         }
         return true
@@ -628,6 +871,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = buildMenu(target: c)
         c.show()
 
+        // From any app: ⌃⌥R record/stop, ⌃⌥P pause/resume, ⌃⌥S scroll
+        let ctrlOpt = controlKey | optionKey
+        HotKeys.register(keyCode: kVK_ANSI_R, modifiers: ctrlOpt) { [weak c] in c?.toggleRecording(nil) }
+        HotKeys.register(keyCode: kVK_ANSI_P, modifiers: ctrlOpt) { [weak c] in c?.togglePauseRecording(nil) }
+        HotKeys.register(keyCode: kVK_ANSI_S, modifiers: ctrlOpt) { [weak c] in c?.togglePlay(nil) }
+
         let arg = CommandLine.arguments.dropFirst().first {
             ["md", "markdown", "mdown", "txt"].contains(URL(fileURLWithPath: $0).pathExtension.lowercased())
         }
@@ -648,6 +897,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// Quitting during a take saves it first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let r = controller?.recorder, [.recording, .paused, .saving].contains(r.state) else { return .terminateNow }
+        r.onFinish = { NSApp.reply(toApplicationShouldTerminate: true) }
+        if r.state != .saving { r.stop() }
+        return .terminateLater
+    }
 
     private func buildMenu(target: PrompterController) -> NSMenu {
         let main = NSMenu()
@@ -687,6 +944,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Faster", #selector(PrompterController.faster(_:)), up, []),
             item("Slower", #selector(PrompterController.slower(_:)), down, []),
             item("Back to Top", #selector(PrompterController.backToTop(_:)), home, []),
+        ])
+        let cameraItem = NSMenuItem(title: "Camera", action: nil, keyEquivalent: "")
+        cameraItem.submenu = target.deviceMenu(audio: false)
+        let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+        micItem.submenu = target.deviceMenu(audio: true)
+        let hint = NSMenuItem(title: "From any app: ⌃⌥R record · ⌃⌥P pause · ⌃⌥S scroll", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        submenu("Record", [
+            item("Start Recording", #selector(PrompterController.toggleRecording(_:)), "r", []),
+            item("Pause Recording", #selector(PrompterController.togglePauseRecording(_:)), "p", []),
+            .separator(),
+            cameraItem,
+            micItem,
+            item("Camera Preview", #selector(PrompterController.toggleCameraPreview(_:)), "p"),
+            .separator(),
+            item("Countdown Before Recording", #selector(PrompterController.toggleCountdown(_:))),
+            item("Scroll While Recording", #selector(PrompterController.toggleScrollWithRecording(_:))),
+            .separator(),
+            item("Show Last Recording in Finder", #selector(PrompterController.showLastRecording(_:)), "r", [.command, .shift]),
+            item("Open Recordings Folder", #selector(PrompterController.openRecordingsFolder(_:))),
+            .separator(),
+            hint,
         ])
         submenu("View", [
             item("Bigger Text", #selector(PrompterController.biggerText(_:)), "+"),

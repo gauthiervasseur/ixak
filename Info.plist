@@ -36,8 +36,12 @@
 	<string>202612151516</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Їжак records your video while you read your script.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Їжак records your voice with your video.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

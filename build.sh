@@ -10,7 +10,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 for arch in arm64 x86_64; do
-  swiftc -O -swift-version 5 -target $arch-apple-macos13.0 -o build/Ixak-$arch Sources/main.swift
+  swiftc -O -swift-version 5 -target $arch-apple-macos13.0 -o build/Ixak-$arch Sources/*.swift
 done
 lipo -create -output "$APP/Contents/MacOS/Ixak" build/Ixak-arm64 build/Ixak-x86_64
 cp Info.plist "$APP/Contents/"
